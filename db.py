@@ -77,6 +77,15 @@ BEGIN
         ALTER TABLE questions ADD CONSTRAINT questions_answer_kind_check CHECK (answer_kind IN ('text','photo','voice','video'));
     END IF;
 END $migration$;
+CREATE TABLE IF NOT EXISTS question_reminders (
+    question_id BIGINT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    stage_hours INTEGER NOT NULL CHECK (stage_hours IN (5,10,24)),
+    due_at TIMESTAMPTZ NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','skipped','failed','unknown')),
+    PRIMARY KEY (question_id,stage_hours)
+);
+CREATE INDEX IF NOT EXISTS question_reminders_due_idx ON question_reminders(due_at) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS questions_asker_id_idx ON questions(asker_id, id DESC);
 CREATE INDEX IF NOT EXISTS questions_creator_id_idx ON questions(creator_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS bans (
     creator_id BIGINT NOT NULL REFERENCES creators(user_id),

@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import db
 import admin
+import reminders
 
 logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 log = logging.getLogger('anonymousque')
@@ -33,7 +34,7 @@ def buttons(*rows):
 def home_keyboard(has_channel):
     return buttons([('📥 Неотвеченные вопросы', 'inbox')], [('📢 Подключить канал', 'channel')],
                    *([[('❌ Отключить канал', 'unlink')]] if has_channel else []),
-                   [('⚙️ Настройки вопросов', 'settings')], [('📊 Статистика', 'stats')], [('🆘 Поддержка', 'support')])
+                   [('⚙️ Настройки вопросов', 'settings')], [('📊 Статистика', 'stats')], [('📋 Мои вопросы', 'history:0')], [('🆘 Поддержка', 'support')])
 
 def question_keyboard(qid):
     return buttons([('✍️ Ответить', f'answer:{qid}')], [('⏭ Пропустить', f'skip:{qid}')], [('🚫 Заблокировать / разблокировать', f'ban:{qid}')])
@@ -135,6 +136,43 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
 async def start(message: Message, state: FSMContext, bot: Bot, pool):
     await state.clear()
     await cabinet(message, bot, pool)
+
+@r.message(Command('history'))
+async def history_command(message: Message, state: FSMContext, bot: Bot, pool):
+    await state.clear()
+    await show_history(message, message.from_user.id, 0, bot, pool)
+
+@r.callback_query(F.data.startswith('history:'))
+async def history_callback(callback: CallbackQuery, bot: Bot, pool):
+    try:
+        offset = int(callback.data.split(':',1)[1])
+        if offset < 0 or offset > 1000000: raise ValueError
+    except (IndexError, ValueError):
+        await callback.answer('Некорректная кнопка.', show_alert=True); return
+    await callback.answer()
+    await show_history(callback.message, callback.from_user.id, offset, bot, pool)
+
+async def show_history(message, uid, offset, bot, pool):
+    count = await pool.fetchval("SELECT count(*) FROM questions WHERE asker_id=$1 AND delivery_status='sent'", uid)
+    if not count:
+        await message.answer('Вы ещё не отправили ни одного доставленного вопроса.'); return
+    offset = min(offset,count-1)
+    q = await pool.fetchrow("""SELECT q.*,c.channel_title FROM questions q LEFT JOIN creators c ON c.user_id=q.creator_id
+        WHERE q.asker_id=$1 AND q.delivery_status='sent' ORDER BY q.id DESC LIMIT 1 OFFSET $2""", uid, offset)
+    if not q:
+        await message.answer('Список изменился. Откройте /history ещё раз.'); return
+    nav = []
+    if offset: nav.append(('⬅️ Назад', f'history:{offset-1}'))
+    if offset+1<count: nav.append(('Вперёд ➡️', f'history:{offset+1}'))
+    markup = buttons(nav) if nav else None
+    title = (q['channel_title'] or 'креатору').encode('utf-16-le')[:160].decode('utf-16-le', errors='ignore')
+    header = f'📋 Ваш вопрос #{q["id"]} · {offset+1}/{count}\nКому: {title}'
+    if q['answer_kind'] and q['answer_delivery_status'] == 'sent':
+        await send_item(bot, uid, q['kind'], q['file_id'], q['body'], header)
+        await send_item(bot, uid, q['answer_kind'], q['answer_file_id'], q['answer_body'] or '', '💬 Ответ креатора', markup)
+    else:
+        suffix = 'В старой версии вопрос отмечен отвеченным, но текст ответа не сохранился.' if q['legacy_answered'] else 'Ответ пока не получен.'
+        await send_item(bot, uid, q['kind'], q['file_id'], q['body'], header + '\n' + suffix, markup)
 
 @r.callback_query(F.data == 'channel')
 async def channel_start(callback: CallbackQuery, state: FSMContext):
@@ -302,7 +340,7 @@ async def stats(callback: CallbackQuery, pool):
     await callback.message.answer(f'📊 Статистика\nПолучено всего: {row["total"]}\nЗа последние 7 дней: {row["week"]}; за предыдущие 7 дней: {row["previous_week"]}\nНовых: {row["new"]}\nОтвеченных: {row["answered"]}\nПропущенных: {row["skipped"]}\nОпубликовано ответов: {row["published"]}\nЗа последние 7 дней: ответов {row["answered_week"]}, публикаций {row["published_week"]}\n\nДаты публикаций учитываются только после этого обновления. В ответах учитываются также отметки из старой версии; их содержание могло не сохраниться.')
 
 @r.message(Flow.question)
-async def ask(message: Message, state: FSMContext, bot: Bot, pool, rate_limit: int):
+async def ask(message: Message, state: FSMContext, bot: Bot, pool, rate_limit: int, reminder_wakeup=None):
     data = payload(message)
     if not data:
         await message.answer('Отправьте текст до 3000 символов, фото, видео или голосовое с подписью до 800 символов. /cancel — отмена.')
@@ -335,8 +373,14 @@ async def ask(message: Message, state: FSMContext, bot: Bot, pool, rate_limit: i
         await pool.execute("UPDATE questions SET delivery_status='failed' WHERE id=$1", q['id'])
         await message.answer('Не удалось доставить вопрос креатору. Попробуйте позже.')
         return
-    await pool.execute("UPDATE questions SET delivery_status='sent' WHERE id=$1", q['id'])
-    await message.answer('✅ Вопрос отправлен. Если креатор ответит, бот пришлёт ответ сюда.')
+    await pool.execute("""WITH delivered AS (
+        UPDATE questions SET delivery_status='sent' WHERE id=$1 AND delivery_status='pending' RETURNING id,created_at
+    ) INSERT INTO question_reminders(question_id,stage_hours,due_at)
+      SELECT id,h,created_at+h*interval '1 hour' FROM delivered CROSS JOIN (VALUES (5),(10),(24)) AS stages(h)
+      ON CONFLICT(question_id,stage_hours) DO NOTHING""", q['id'])
+    if reminder_wakeup is not None:
+        reminder_wakeup.set()
+    await message.answer('✅ Вопрос отправлен. Если креатор ответит, бот пришлёт ответ сюда.', reply_markup=buttons([('📋 Мои вопросы', 'history:0')]))
 
 async def get_callback_question(callback, pool):
     try:
@@ -503,13 +547,16 @@ async def main():
     dp.include_router(r)
     broadcast_wakeup = asyncio.Event()
     worker = asyncio.create_task(admin.broadcast_worker(bot, pool, broadcast_wakeup))
+    reminder_wakeup = asyncio.Event()
+    reminder_worker = asyncio.create_task(reminders.worker(bot, pool, reminder_wakeup))
     try:
         # Polling and webhook cannot be active together. Do not discard pending updates.
         await bot.delete_webhook(drop_pending_updates=False)
-        await dp.start_polling(bot, pool=pool, rate_limit=rate, admin_ids=admin_ids, broadcast_wakeup=broadcast_wakeup, handle_signals=True)
+        await dp.start_polling(bot, pool=pool, rate_limit=rate, admin_ids=admin_ids, broadcast_wakeup=broadcast_wakeup, reminder_wakeup=reminder_wakeup, handle_signals=True)
     finally:
         worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        reminder_worker.cancel()
+        await asyncio.gather(worker, reminder_worker, return_exceptions=True)
         await bot.session.close()
         await pool.close()
 

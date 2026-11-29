@@ -28,7 +28,7 @@ def owner(uid, admin_ids):
     return uid in admin_ids
 
 def menu():
-    return kb([('📊 Общая статистика', 'adm:stats')], [('📣 Сервисное уведомление', 'adm:service')], [('💼 Рекламная рассылка', 'adm:ads')], [('📋 Последние рассылки', 'adm:jobs')])
+    return kb([('📊 Общая статистика', 'adm:stats')], [('📈 Рост за 7 дней', 'adm:growth')], [('📣 Сервисное уведомление', 'adm:service')], [('💼 Рекламная рассылка', 'adm:ads')], [('📋 Последние рассылки', 'adm:jobs')])
 
 class SupportFlow(StatesGroup):
     question = State()
@@ -152,6 +152,23 @@ async def stats(callback: CallbackQuery, pool, admin_ids):
         f'Доставлено вопросов: {q["total"]}, за 7 дней: {q["week"]}\nДоставлено ответов: {q["answers"]}\n\n'
         f'Потенциальные получатели рассылок: {row["eligible"]}\nИзвестно о блокировке бота: {row["blocked"]}\n\n'
         'Активность — действия в личном чате с ботом. Для перенесённых пользователей дата первого действия может быть неизвестна.', reply_markup=menu())
+
+@router.callback_query(F.data == 'adm:growth')
+async def growth(callback: CallbackQuery, pool, admin_ids):
+    if not owner(callback.from_user.id, admin_ids):
+        await callback.answer('Нет доступа.', show_alert=True); return
+    rows = await pool.fetch("""WITH days AS (
+        SELECT ((now() AT TIME ZONE 'UTC')::date - g.n)::date AS day FROM generate_series(0,6) AS g(n)
+    ) SELECT d.day,
+      (SELECT COUNT(*) FROM bot_users u WHERE (u.first_seen AT TIME ZONE 'UTC')::date=d.day) AS users,
+      (SELECT COUNT(*) FROM creators c WHERE (c.created_at AT TIME ZONE 'UTC')::date=d.day) AS creators,
+      (SELECT COUNT(*) FROM questions q WHERE q.delivery_status='sent' AND (q.created_at AT TIME ZONE 'UTC')::date=d.day) AS questions,
+      (SELECT COUNT(DISTINCT q.creator_id) FROM questions q WHERE (q.delivery_status='sent' AND (q.created_at AT TIME ZONE 'UTC')::date=d.day) OR (q.answered_at AT TIME ZONE 'UTC')::date=d.day) AS active_creators
+      FROM days d ORDER BY d.day DESC""")
+    lines = [f'{r["day"]}: пользователей +{r["users"]}, новых креаторов +{r["creators"]}, активных креаторов {r["active_creators"]}, вопросов {r["questions"]}' for r in rows]
+    await callback.answer()
+    await callback.message.answer('📈 Рост за 7 календарных дней (UTC)\n\n' + '\n'.join(lines) +
+        '\n\nАктивные креаторы — получившие вопрос или ответившие в этот день. Для части перенесённых пользователей дата первого действия неизвестна.', reply_markup=menu())
 
 @router.callback_query(F.data == 'adm:jobs')
 async def recent_jobs(callback: CallbackQuery, pool, admin_ids):

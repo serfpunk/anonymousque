@@ -28,7 +28,17 @@ def owner(uid, admin_ids):
     return uid in admin_ids
 
 def menu():
-    return kb([('📊 Общая статистика', 'adm:stats')], [('📈 Рост за 7 дней', 'adm:growth')], [('📣 Сервисное уведомление', 'adm:service')], [('💼 Рекламная рассылка', 'adm:ads')], [('📋 Последние рассылки', 'adm:jobs')])
+    return kb(
+        [('📊 Пользователи и вопросы', 'adm:stats'), ('📈 Рост за 7 дней', 'adm:growth')],
+        [('📣 Сервисное уведомление', 'adm:service')],
+        [('💼 Рекламная рассылка', 'adm:ads')],
+        [('📋 Последние рассылки', 'adm:jobs')],
+        [('↩️ Главное меню', 'menu:home')],
+    )
+
+ADMIN_MENU_TEXT = ('🔐 Админка\n\nСтатистика и рассылки — в кнопках ниже. '
+                   'Обращения в поддержку приходят вам отдельными сообщениями. '
+                   '/cancel — отменить подготовку рассылки.')
 
 class SupportFlow(StatesGroup):
     question = State()
@@ -127,7 +137,15 @@ async def admin_menu(message: Message, state: FSMContext, admin_ids):
     if not owner(message.from_user.id, admin_ids):
         return  # No admin functions or data are disclosed to other users.
     await state.clear()
-    await message.answer('🔐 Админка. Выберите действие. /cancel — отменить подготовку рассылки.', reply_markup=menu())
+    await message.answer(ADMIN_MENU_TEXT, reply_markup=menu())
+
+@router.callback_query(F.data == 'adm:open')
+async def admin_menu_button(callback: CallbackQuery, state: FSMContext, admin_ids):
+    if not owner(callback.from_user.id, admin_ids):
+        await callback.answer('Нет доступа.', show_alert=True); return
+    await state.clear()
+    await callback.answer()
+    await callback.message.answer(ADMIN_MENU_TEXT, reply_markup=menu())
 
 @router.callback_query(F.data == 'adm:stats')
 async def stats(callback: CallbackQuery, pool, admin_ids):

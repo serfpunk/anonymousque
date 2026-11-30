@@ -31,10 +31,18 @@ class Flow(StatesGroup):
 def buttons(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
-def home_keyboard(has_channel):
-    return buttons([('📥 Неотвеченные вопросы', 'inbox')], [('📢 Подключить канал', 'channel')],
-                   *([[('❌ Отключить канал', 'unlink')]] if has_channel else []),
-                   [('⚙️ Настройки вопросов', 'settings')], [('📊 Статистика', 'stats')], [('📋 Мои вопросы', 'history:0')], [('🆘 Поддержка', 'support')])
+def home_keyboard(has_channel, is_admin=False):
+    rows = [
+        [('📥 Входящие вопросы', 'inbox'), ('📋 Мои вопросы', 'history:0')],
+        [('📊 Статистика', 'stats'), ('⚙️ Настройки', 'settings')],
+        [('📢 Подключить канал', 'channel')],
+    ]
+    if has_channel:
+        rows.append([('❌ Отключить канал', 'unlink')])
+    rows.append([('🆘 Поддержка', 'support')])
+    if is_admin:
+        rows.append([('🔐 Админка', 'adm:open')])
+    return buttons(*rows)
 
 def question_keyboard(qid):
     return buttons([('✍️ Ответить', f'answer:{qid}')], [('⏭ Пропустить', f'skip:{qid}')], [('🚫 Заблокировать / разблокировать', f'ban:{qid}')])
@@ -95,11 +103,13 @@ def combined_post(question, answer, username, public_code):
         f'<a href="{html.escape(link, quote=True)}">{label}</a>'
     )
 
-async def cabinet(message, bot, pool):
-    user = await db.register(pool, message.from_user.id)
+async def cabinet(message, bot, pool, *, uid=None, admin_ids=frozenset()):
+    # Callback messages belong to the bot; always use the clicker's id.
+    uid = message.from_user.id if uid is None else uid
+    user = await db.register(pool, uid)
     me = await bot.get_me()
     channel = user['channel_title'] or 'не подключён'
-    await message.answer(f'👋 Кабинет креатора\n\nВаша ссылка для вопросов:\nhttps://t.me/{me.username}?start={user["public_code"]}\n\nКанал: {channel}\n\nРазместите ссылку в канале. Ответы можно отправлять лично и при желании публиковать.\n\nБот может отправлять сервисные уведомления и рекламу. Чтобы прекратить все сообщения, остановите бота в Telegram.', reply_markup=home_keyboard(bool(user['channel_id'])))
+    await message.answer(f'👋 Кабинет креатора\n\nВаша ссылка для вопросов:\nhttps://t.me/{me.username}?start={user["public_code"]}\n\nКанал: {channel}\n\nРазместите ссылку в канале. Ответы можно отправлять лично и при желании публиковать.\n\nБот может отправлять сервисные уведомления и рекламу. Чтобы прекратить все сообщения, остановите бота в Telegram.', reply_markup=home_keyboard(bool(user['channel_id']), uid in admin_ids))
 
 @r.message(Command('cancel'))
 async def cancel(message: Message, state: FSMContext):
@@ -133,9 +143,16 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
         'Не включайте личные данные, если не хотите их раскрывать. Фото и голос также могут вас идентифицировать.\n\nБот может отправлять сервисные уведомления и рекламу. Чтобы прекратить все сообщения, остановите бота в Telegram. /cancel — отмена. /support — связь с поддержкой.')
 
 @r.message(CommandStart())
-async def start(message: Message, state: FSMContext, bot: Bot, pool):
+@r.message(Command('global'))
+async def start(message: Message, state: FSMContext, bot: Bot, pool, admin_ids=frozenset()):
     await state.clear()
-    await cabinet(message, bot, pool)
+    await cabinet(message, bot, pool, admin_ids=admin_ids)
+
+@r.callback_query(F.data == 'menu:home')
+async def home_callback(callback: CallbackQuery, state: FSMContext, bot: Bot, pool, admin_ids):
+    await state.clear()
+    await callback.answer()
+    await cabinet(callback.message, bot, pool, uid=callback.from_user.id, admin_ids=admin_ids)
 
 @r.message(Command('history'))
 async def history_command(message: Message, state: FSMContext, bot: Bot, pool):

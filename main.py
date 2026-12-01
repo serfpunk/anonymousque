@@ -36,6 +36,7 @@ def home_keyboard(has_channel, is_admin=False):
         [('📥 Входящие вопросы', 'inbox'), ('📋 Мои вопросы', 'history:0')],
         [('📊 Статистика', 'stats'), ('⚙️ Настройки', 'settings')],
         [('📢 Подключить канал', 'channel')],
+        [('⭐ Pro', 'openpro')],
     ]
     if has_channel:
         rows.append([('❌ Отключить канал', 'unlink')])
@@ -147,6 +148,13 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
 async def start(message: Message, state: FSMContext, bot: Bot, pool, admin_ids=frozenset()):
     await state.clear()
     await cabinet(message, bot, pool, admin_ids=admin_ids)
+
+@r.callback_query(F.data == 'openpro')
+async def open_pro(callback: CallbackQuery, state: FSMContext, pool):
+    import pro_gift_preview_menu
+    await callback.answer()
+    await state.clear()
+    await pro_gift_preview_menu.display(callback.message, callback.from_user.id, pool)
 
 @r.callback_query(F.data == 'menu:home')
 async def home_callback(callback: CallbackQuery, state: FSMContext, bot: Bot, pool, admin_ids):
@@ -555,25 +563,57 @@ async def main():
         if any(uid <= 0 for uid in admin_ids): raise ValueError
     except ValueError:
         raise SystemExit('ADMIN_IDS must contain numeric Telegram user IDs separated by commas')
+    import event_inbox_testonly
+    import pro_access_grants
+    import pro_alert_queue_testonly
+    import pro_billing_testonly
+    import pro_demo_only
+    import pro_explore_testonly
+    import pro_features
+    import pro_grant_test_ui
+    import pro_gift_preview_menu
+    import pro_payments
+    import pro_refund_cancel_testonly
+    import pro_schedule
+    import pro_schedule_demo_ui
+    import pro_style_demo
+    import pro_timezone
+    import pro_user_cancel_testonly
+    from payment_safe_tracking_testonly import PaymentSafeTracking
     pool = await db.create_pool(url)
+    for sql in (pro_payments.SCHEMA, pro_demo_only.SCHEMA, pro_schedule.SCHEMA, pro_timezone.SCHEMA,
+                pro_style_demo.SCHEMA, pro_access_grants.SCHEMA, pro_billing_testonly.SCHEMA,
+                pro_refund_cancel_testonly.SCHEMA, pro_user_cancel_testonly.SCHEMA,
+                pro_alert_queue_testonly.SCHEMA, event_inbox_testonly.SCHEMA):
+        await pool.execute(sql)
+    pro_demo_only.demo_access = pro_access_grants.require_pro
+    pro_features.require_pro = pro_access_grants.require_pro
+    pro_timezone.require_pro = pro_access_grants.require_pro
     bot = Bot(token)
     dp = Dispatcher()
-    dp.message.outer_middleware(admin.TrackUsers())
+    dp.message.outer_middleware(PaymentSafeTracking())
     dp.callback_query.outer_middleware(admin.TrackUsers())
+    for feature in (event_inbox_testonly.router, pro_billing_testonly.router, pro_grant_test_ui.router,
+                    pro_gift_preview_menu.router, pro_demo_only.router, pro_explore_testonly.router,
+                    pro_schedule_demo_ui.router, pro_style_demo.router):
+        dp.include_router(feature)
     dp.include_router(admin.router)
     dp.include_router(r)
     broadcast_wakeup = asyncio.Event()
     worker = asyncio.create_task(admin.broadcast_worker(bot, pool, broadcast_wakeup))
     reminder_wakeup = asyncio.Event()
     reminder_worker = asyncio.create_task(reminders.worker(bot, pool, reminder_wakeup))
+    alert_worker = asyncio.create_task(pro_alert_queue_testonly.worker(pool, bot, admin_ids))
     try:
         # Polling and webhook cannot be active together. Do not discard pending updates.
+        # Pro payments are handled in this same poll. A second getUpdates loop is not started.
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, pool=pool, rate_limit=rate, admin_ids=admin_ids, broadcast_wakeup=broadcast_wakeup, reminder_wakeup=reminder_wakeup, handle_signals=True)
     finally:
         worker.cancel()
         reminder_worker.cancel()
-        await asyncio.gather(worker, reminder_worker, return_exceptions=True)
+        alert_worker.cancel()
+        await asyncio.gather(worker, reminder_worker, alert_worker, return_exceptions=True)
         await bot.session.close()
         await pool.close()
 

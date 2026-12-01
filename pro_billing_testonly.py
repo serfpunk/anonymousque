@@ -9,17 +9,31 @@ import admin,pro_checkout,pro_payments,pro_access_grants,pro_refund_review_draft
 router=Router(name='pro_billing_testonly')
 router.message.filter(F.chat.type=='private')
 router.callback_query.filter(F.message.chat.type=='private')
-VERSION='test-draft-v1'
+VERSION='pro-150-30d'
 log=logging.getLogger('pro_billing_testonly')
 SCHEMA='''CREATE TABLE IF NOT EXISTS pro_test_terms_acceptances (
  creator_id BIGINT NOT NULL,
  version TEXT NOT NULL,
  accepted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  PRIMARY KEY(creator_id,version)
-);'''
-TEST_TERMS=('Pro: 1 звезда за 10 минут. Автопродления нет. '
- 'Пока эти 10 минут идут, второй счёт не создаётся, и срок не суммируется. '
- 'Подарочный доступ эта оплата не заменяет. По вопросам платежей — /paysupport.')
+);
+CREATE TABLE IF NOT EXISTS pro_refund_requests (
+ id BIGSERIAL PRIMARY KEY,
+ creator_id BIGINT NOT NULL,
+ charge_id TEXT NOT NULL,
+ amount INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK (status IN ('pending','approving','approved','rejected','failed')),
+ admin_id BIGINT,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ decided_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pro_refund_requests_one_open
+ ON pro_refund_requests(charge_id) WHERE status IN ('pending','approving');'''
+TEST_TERMS=('Pro: 150 звёзд каждые 30 дней. Telegram продлевает подписку сам, пока её не отменить. '
+ 'Отмена продления не забирает уже оплаченные дни. '
+ 'Пока оплаченный срок идёт, второй счёт не создаётся. '
+ 'Подарочный доступ эта оплата не заменяет. Возврат звезды — только после подтверждения администратора, команда /prorefund. '
+ 'По вопросам платежей — /paysupport.')
 
 def kb(label,data):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label,callback_data=data)]])
@@ -54,7 +68,7 @@ async def show_test(message,pool):
     row=await pro_access_grants.access(pool,message.from_user.id)
     if row['paid_until'] or row['gift_until']:
         await message.answer('Доступ Pro уже активен. Новый счёт не создаётся, срок не продлевается. /prostatus — сведения.');return
-    await message.answer(TEST_TERMS,reply_markup=kb('Согласен, 1 звезда на 10 минут','billingtest:agree'))
+    await message.answer(TEST_TERMS,reply_markup=kb('Согласен, 150 звёзд за 30 дней','billingtest:agree'))
 
 @router.callback_query(F.data=='billingtest:agree')
 async def agree(cb,bot,pool):
@@ -73,14 +87,14 @@ async def agree(cb,bot,pool):
     except Exception:
         await cb.answer('Не удалось создать тестовый счёт.',show_alert=True);return
     await cb.answer()
-    markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Оплатить 1 звезду',url=link)]])
-    await cb.message.answer('1 звезда за 10 минут. Автопродления нет, повторная оплата срок не увеличивает.',reply_markup=markup)
+    markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Оплатить 150 звёзд',url=link)]])
+    await cb.message.answer('150 звёзд за 30 дней. Дальше Telegram продлевает подписку сам. Отмена через /procancel оставляет уже оплаченные дни.',reply_markup=markup)
 
 @router.pre_checkout_query()
 async def precheckout(query,bot,pool):
     try: ok=await asyncio.wait_for(pro_checkout.approve_checkout(pool,query.id,query.from_user.id,query.invoice_payload,query.currency,query.total_amount),timeout=6)
     except Exception: ok=False
-    await bot.answer_pre_checkout_query(query.id,ok=ok,error_message=None if ok else 'Не удалось подтвердить тестовую подписку.')
+    await bot.answer_pre_checkout_query(query.id,ok=ok,error_message=None if ok else 'Не удалось подтвердить подписку.')
 
 @router.message(F.successful_payment)
 async def successful(message,pool,bot,admin_ids):
@@ -96,7 +110,7 @@ async def successful(message,pool,bot,admin_ids):
         await alert_admins(pool,admin_ids,'payment')
         await message.answer('ТЕСТ: доступ не подтверждён. Обратитесь в /paysupport и сохраните чек.');return
     if inserted:
-        await message.answer('Оплата в 1 звезду записана. Доступ на 10 минут.' if status['paid_until'] else 'Платёж записан, но доступ требует проверки. /paysupport')
+        await message.answer('Подписка записана: 150 звёзд, доступ до конца оплаченных 30 дней. Продление отменяется командой /procancel.' if status['paid_until'] else 'Платёж записан, но доступ требует проверки. /paysupport')
 
 @router.message(F.refunded_payment)
 async def refunded(message,pool,bot,admin_ids):
@@ -112,25 +126,118 @@ async def refunded(message,pool,bot,admin_ids):
         await alert_admins(pool,admin_ids,'refund')
         await message.answer('ТЕСТ: событие возврата требует проверки. /paysupport')
 
+async def _notify_admins(bot, admin_ids, text, markup=None):
+    for admin_id in sorted(admin_ids):
+        try:
+            await bot.send_message(admin_id, text, reply_markup=markup)
+        except Exception:
+            log.critical('refund request notice was not delivered')
+
 @router.message(Command('prorefund'))
-async def refund_own(message, bot, pool):
+async def refund_own(message, bot, pool, admin_ids):
     uid = message.from_user.id
-    row = await pool.fetchrow('''SELECT charge_id FROM pro_test_payments
-        WHERE creator_id=$1 AND currency='XTR' AND amount=1
+    row = await pool.fetchrow('''SELECT charge_id, amount, created_at FROM pro_test_payments
+        WHERE creator_id=$1 AND currency='XTR'
           AND NOT EXISTS (SELECT 1 FROM pro_test_refunds r WHERE r.charge_id=pro_test_payments.charge_id)
         ORDER BY created_at DESC LIMIT 1''', uid)
     if not row:
-        await message.answer('Нет вашей оплаты в 1 звезду, которую ещё можно вернуть.')
+        await message.answer('Нет вашей оплаты, которую ещё можно вернуть.')
+        return
+    open_row = await pool.fetchrow('''SELECT id, status FROM pro_refund_requests
+        WHERE charge_id=$1 AND status IN ('pending','approving')''', row['charge_id'])
+    if open_row:
+        await message.answer('Запрос уже у администратора. Звезда вернётся только после подтверждения.')
+        return
+    request_id = await pool.fetchval('''INSERT INTO pro_refund_requests(creator_id,charge_id,amount,status)
+        VALUES($1,$2,$3,'pending') ON CONFLICT DO NOTHING RETURNING id''', uid, row['charge_id'], row['amount'])
+    if not request_id:
+        await message.answer('Запрос уже у администратора. Звезда вернётся только после подтверждения.')
+        return
+    when = row['created_at'].strftime('%d.%m.%Y %H:%M UTC')
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='Подтвердить возврат', callback_data=f'rfy:{request_id}')],
+        [InlineKeyboardButton(text='Отклонить', callback_data=f'rfn:{request_id}')]])
+    await _notify_admins(bot, admin_ids,
+        f'Запрос возврата\nПользователь: {uid}\nСумма: {row["amount"]} ⭐\nОплата: {when}\nЗвезда не возвращается, пока вы не подтвердите.',
+        markup)
+    await message.answer('Запрос отправлен администратору. Звезда вернётся только после подтверждения. Проверьте /prostatus.')
+
+def _refund_request_id(data):
+    raw = data[4:]
+    if not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if 0 < value < 2**63 else None
+
+@router.callback_query(F.data.startswith('rfn:'))
+async def refund_reject(cb, bot, pool, admin_ids):
+    if cb.from_user.id not in admin_ids:
+        await cb.answer('Нет доступа.', show_alert=True)
+        return
+    request_id = _refund_request_id(cb.data)
+    if request_id is None:
+        await cb.answer('Запрос устарел.', show_alert=True)
+        return
+    row = await pool.fetchrow('''UPDATE pro_refund_requests SET status='rejected', admin_id=$2, decided_at=now()
+        WHERE id=$1 AND status='pending' RETURNING creator_id, amount''', request_id, cb.from_user.id)
+    if not row:
+        await cb.answer('Этот запрос уже разобран.', show_alert=True)
+        return
+    await cb.answer('Возврат отклонён.')
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    try:
+        await bot.send_message(row['creator_id'], f'Возврат {row["amount"]} ⭐ отклонён. Оплата и доступ не изменились.')
+    except Exception:
+        log.critical('refund rejection was not delivered')
+
+@router.callback_query(F.data.startswith('rfy:'))
+async def refund_approve(cb, bot, pool, admin_ids):
+    if cb.from_user.id not in admin_ids:
+        await cb.answer('Нет доступа.', show_alert=True)
+        return
+    request_id = _refund_request_id(cb.data)
+    if request_id is None:
+        await cb.answer('Запрос устарел.', show_alert=True)
+        return
+    row = await pool.fetchrow('''UPDATE pro_refund_requests SET status='approving', admin_id=$2, decided_at=now()
+        WHERE id=$1 AND status='pending' RETURNING creator_id, charge_id, amount''', request_id, cb.from_user.id)
+    if not row:
+        await cb.answer('Этот запрос уже разобран.', show_alert=True)
+        return
+    await cb.answer()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    still = await pool.fetchval('''SELECT EXISTS(SELECT 1 FROM pro_test_payments p
+        WHERE p.charge_id=$1 AND p.creator_id=$2 AND p.amount=$3 AND p.currency='XTR'
+          AND NOT EXISTS (SELECT 1 FROM pro_test_refunds r WHERE r.charge_id=p.charge_id))''',
+        row['charge_id'], row['creator_id'], row['amount'])
+    if not still:
+        await pool.execute('''UPDATE pro_refund_requests SET status='failed', decided_at=now() WHERE id=$1 AND status='approving' ''', request_id)
+        await cb.message.answer('Эту оплату уже нельзя вернуть.')
         return
     try:
-        ok = await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=row['charge_id'])
+        ok = await bot.refund_star_payment(user_id=row['creator_id'], telegram_payment_charge_id=row['charge_id'])
     except Exception:
-        await message.answer('Telegram не подтвердил возврат. Повторно звезда не списывается. Если она не вернётся, напишите /paysupport.')
-        return
+        ok = False
     if ok is not True:
-        await message.answer('Telegram не подтвердил возврат.')
+        await pool.execute('''UPDATE pro_refund_requests SET status='failed', decided_at=now() WHERE id=$1 AND status='approving' ''', request_id)
+        await cb.message.answer('Telegram не подтвердил возврат. Звезда не списана повторно.')
+        try:
+            await bot.send_message(row['creator_id'], 'Администратор подтвердил возврат, но Telegram его не принял. Напишите /paysupport.')
+        except Exception:
+            log.critical('refund failure was not delivered')
         return
-    await message.answer('Запрос возврата отправлен. Когда Telegram подтвердит, звезда вернётся на баланс, а оплаченный доступ исчезнет. Проверьте /prostatus.')
+    await pool.execute('''UPDATE pro_refund_requests SET status='approved', decided_at=now() WHERE id=$1 AND status='approving' ''', request_id)
+    await cb.message.answer(f'Возврат {row["amount"]} ⭐ отправлен в Telegram.')
+    try:
+        await bot.send_message(row['creator_id'], 'Возврат подтверждён. Когда Telegram зачислит звезду, оплаченный доступ исчезнет. Проверьте /prostatus.')
+    except Exception:
+        log.critical('refund approval was not delivered')
 
 @router.message(Command('paysupport'))
 async def paysupport(message,state):
@@ -191,11 +298,18 @@ class CancelFlow(StatesGroup):
 
 @router.message(Command('procancel'))
 async def cancel_prompt(message,pool,state):
-    row=await pro_access_grants.access(pool,message.from_user.id)
-    if not row or not row['paid_until']:
-        await message.answer('Активного оплаченного доступа нет. Подарочный доступ эта команда не отменяет.');return
-    await state.clear()
-    await message.answer('Автопродления нет. Оплаченные 10 минут закончатся сами, отменять в Telegram нечего.')
+    paid = await pro_user_cancel_testonly.current(pool, message.from_user.id)
+    if not paid:
+        await message.answer('Активной оплаченной подписки нет. Подарочный доступ эта команда не отменяет.');return
+    if paid['is_cancelled']:
+        await message.answer('Автопродление уже отменено. Оплаченные дни сохраняются до конца срока.');return
+    await state.clear(); await state.set_state(CancelFlow.confirm)
+    token = secrets.token_urlsafe(18)
+    await state.update_data(cancel_token=token, first_charge_id=paid['first_charge_id'])
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='Да, отменить продление', callback_data='pct:'+token)],
+        [InlineKeyboardButton(text='Нет, оставить как есть', callback_data='pcx:'+token)]])
+    await message.answer('Отменить автопродление? Оплаченные дни останутся до конца срока. Подарочный доступ не изменится.', reply_markup=markup)
 
 @router.callback_query(F.data.startswith('pcx:'))
 async def cancel_no(cb,state):
@@ -203,7 +317,7 @@ async def cancel_no(cb,state):
     if await state.get_state()!=CancelFlow.confirm.state or cb.data[4:]!=data.get('cancel_token'):
         await cb.answer('Подтверждение устарело.',show_alert=True);return
     await state.clear();await cb.answer('Оставили без изменений.')
-    await cb.message.answer('ТЕСТ: запрос отмены не отправлен.')
+    await cb.message.answer('Продление остаётся включённым.')
 
 @router.callback_query(F.data.startswith('pct:'))
 async def cancel_yes(cb,bot,pool,state,admin_ids):
@@ -217,11 +331,11 @@ async def cancel_yes(cb,bot,pool,state,admin_ids):
         result='unknown'
     if result in ('unknown','review'): await alert_admins(pool,admin_ids,'cancel')
     text={
-      'confirmed':'ТЕСТ: Telegram подтвердил отмену автопродления. Оплаченный доступ остаётся до конца периода; подарок не изменился.',
-      'already':'ТЕСТ: по данным бота продление уже отменено; состояние в Telegram отдельно не проверялось.',
-      'stale':'ТЕСТ: подписка изменилась или закончилась. Откройте /procancel заново.',
-      'review':'ТЕСТ: исход предыдущей попытки требует проверки. Обратитесь в /paysupport.',
-      'unknown':'ТЕСТ: не удалось подтвердить отмену. Статус неизвестен; обратитесь в /paysupport. Не оплачивайте повторно.'
+      'confirmed':'Автопродление отменено. Оплаченные дни остаются до конца срока, подарок не изменился.',
+      'already':'Продление уже отменено.',
+      'stale':'Подписка изменилась или закончилась. Откройте /procancel заново.',
+      'review':'Прошлую попытку отмены нужно проверить. Напишите /paysupport.',
+      'unknown':'Не удалось подтвердить отмену. Напишите /paysupport и не оплачивайте повторно.'
     }[result]
     await cb.message.answer(text)
 

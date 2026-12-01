@@ -10,7 +10,7 @@ router.message.filter(F.chat.type=='private')
 router.callback_query.filter(F.message.chat.type=='private')
 
 def menu():
-    rows=[ [('💳 1 звезда на 10 минут','pg:billing'),('⏹ О продлении','pg:cancel')],
+    rows=[ [('💳 150 звёзд в месяц','pg:billing'),('⏹ О продлении','pg:cancel')],
            [('🔎 Поиск','pg:search'),('📈 Статистика','pg:stats')],
            [('🗓 Планирование','pg:plan'),('📋 Планы','pg:plans')],
            [('🎨 Стиль','pg:style'),('✍️ Подпись','pg:signature')],
@@ -22,7 +22,7 @@ async def display(message,uid,pool):
     def fmt(v): return v.strftime('%d.%m.%Y %H:%M UTC') if v else 'нет'
     await message.answer('Creator Pro\nОплаченный доступ до: '+fmt(access['paid_until'])+
        '\nПодарочный доступ до: '+fmt(access['gift_until'])+
-       '\nСейчас: 1 звезда за 10 минут, без автопродления. Срок не суммируется.',reply_markup=menu())
+       '\nПодписка: 150 звёзд каждые 30 дней. Продление отменяется, уже оплаченные дни остаются.',reply_markup=menu())
 
 @router.message(Command('pro'))
 async def command(message,state,pool):

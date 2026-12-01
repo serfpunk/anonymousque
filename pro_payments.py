@@ -3,11 +3,10 @@
 No invoice creation, pre-checkout handling, subscription cancellation, refunds,
 renewal reconciliation, or production activation is implemented here.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
-PRICE_STARS = 1
-ACCESS_SECONDS = 10 * 60
-PERIOD_SECONDS = ACCESS_SECONDS
+PRICE_STARS = 150
+PERIOD_SECONDS = 30 * 24 * 60 * 60
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pro_test_orders (
@@ -52,13 +51,14 @@ async def _record_payment(pool, user_id, payment):
     Caller must obtain the event from Telegram, never from user-supplied text.
     """
     if (payment.currency != 'XTR' or payment.total_amount != PRICE_STARS
-        or payment.is_recurring or not payment.telegram_payment_charge_id
-        or not payment.invoice_payload):
+        or not payment.is_recurring or not payment.telegram_payment_charge_id
+        or not payment.invoice_payload or not payment.subscription_expiration_date):
         raise InvalidPayment('Unexpected payment fields')
-    # One payment, ten minutes. Telegram subscriptions can only last 30 days,
-    # so a 1-star subscription would hand out a cheap month. Do not stack time.
-    expires = datetime.now(timezone.utc) + timedelta(seconds=ACCESS_SECONDS)
-    first = True
+    try:
+        expires = datetime.fromtimestamp(payment.subscription_expiration_date, timezone.utc)
+    except (OverflowError, OSError, ValueError, TypeError) as e:
+        raise InvalidPayment('Invalid expiration') from e
+    first = bool(payment.is_first_recurring)
     async with pool.acquire() as con, con.transaction():
         await con.execute('SELECT pg_advisory_xact_lock($1::bigint)',user_id)
         order = await con.fetchrow('SELECT * FROM pro_test_orders WHERE payload=$1 FOR UPDATE', payment.invoice_payload)

@@ -1,7 +1,4 @@
-"""TEST ONLY. Cancel renewal once; uncertain network outcomes need manual review.
-Never use with production Telegram or database.
-"""
-TEST_BASE='https://api.telegram.org/bot{token}/test/{method}'
+"""Cancel renewal once. An uncertain Telegram result stays for manual review."""
 SCHEMA='''CREATE TABLE IF NOT EXISTS pro_test_user_cancel_attempts (
  first_charge_id TEXT PRIMARY KEY,
  creator_id BIGINT NOT NULL,
@@ -15,8 +12,6 @@ async def current(pool,uid):
       WHERE creator_id=$1 AND expires_at>now()''',uid)
 
 async def cancel(pool,bot,uid,expected_first):
-    if getattr(bot.session.api,'base',None)!=TEST_BASE:
-        raise RuntimeError('Test Telegram endpoint required')
     async with pool.acquire() as con,con.transaction():
         await con.execute('SELECT pg_advisory_xact_lock($1::bigint)',uid)
         row=await con.fetchrow('''SELECT first_charge_id,is_cancelled FROM pro_test_entitlements

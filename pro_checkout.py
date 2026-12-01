@@ -1,7 +1,7 @@
 """TEST-ONLY invoice/pre-checkout draft. Not registered with the production bot."""
 import secrets
 from aiogram.types import LabeledPrice
-from pro_payments import PRICE_STARS
+from pro_payments import PERIOD_SECONDS, PRICE_STARS
 
 class CheckoutError(Exception):
     pass
@@ -27,10 +27,11 @@ async def create_invoice(pool,bot,user_id,terms_agreed=False):
             await con.execute("INSERT INTO pro_test_orders(payload,creator_id,state) VALUES($1,$2,'offered')",payload,user_id)
     # Link creation is outside the DB transaction. If Telegram is unavailable,
     # the offered order is reused; pre-checkout still accepts only this user.
-    return await bot.create_invoice_link(title='Pro на 10 минут',
-        description='1 звезда. Доступ на 10 минут, без автопродления. Повторная оплата не удлиняет срок.',
+    return await bot.create_invoice_link(title='Pro на 30 дней',
+        description='150 звёзд каждые 30 дней. Автопродление можно отменить, оплаченный срок при этом сохраняется.',
         payload=payload,currency='XTR',provider_token='',
-        prices=[LabeledPrice(label='Pro — 10 минут',amount=PRICE_STARS)])
+        prices=[LabeledPrice(label='Pro — 30 дней',amount=PRICE_STARS)],
+        subscription_period=PERIOD_SECONDS)
 
 async def approve_checkout(pool,checkout_id,user_id,payload,currency,amount):
     if not checkout_id or not payload or currency!='XTR' or amount!=PRICE_STARS:

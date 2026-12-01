@@ -105,12 +105,32 @@ async def refunded(message,pool,bot,admin_ids):
     try:
         await pro_refund_review_draft.record_refund(pool,message.chat.id,message.refunded_payment)
         result=await pro_refund_cancel_testonly.cancel_after_current_refund(pool,bot,message.chat.id,message.refunded_payment.telegram_payment_charge_id)
-        if result!='confirmed': await alert_admins(pool,admin_ids,'refund')
+        if result=='unknown': await alert_admins(pool,admin_ids,'refund')
         text={'confirmed':'Возврат записан. Автопродления у этой оплаты нет.', 'unknown':'Возврат записан, нужна проверка. /paysupport', 'not_started':'Возврат записан. Автопродления нет, доступ по этому платежу прекращается.'}[result]
         await message.answer(text+' /prostatus — текущий доступ.')
     except Exception:
         await alert_admins(pool,admin_ids,'refund')
         await message.answer('ТЕСТ: событие возврата требует проверки. /paysupport')
+
+@router.message(Command('prorefund'))
+async def refund_own(message, bot, pool):
+    uid = message.from_user.id
+    row = await pool.fetchrow('''SELECT charge_id FROM pro_test_payments
+        WHERE creator_id=$1 AND currency='XTR' AND amount=1
+          AND NOT EXISTS (SELECT 1 FROM pro_test_refunds r WHERE r.charge_id=pro_test_payments.charge_id)
+        ORDER BY created_at DESC LIMIT 1''', uid)
+    if not row:
+        await message.answer('Нет вашей оплаты в 1 звезду, которую ещё можно вернуть.')
+        return
+    try:
+        ok = await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=row['charge_id'])
+    except Exception:
+        await message.answer('Telegram не подтвердил возврат. Повторно звезда не списывается. Если она не вернётся, напишите /paysupport.')
+        return
+    if ok is not True:
+        await message.answer('Telegram не подтвердил возврат.')
+        return
+    await message.answer('Запрос возврата отправлен. Когда Telegram подтвердит, звезда вернётся на баланс, а оплаченный доступ исчезнет. Проверьте /prostatus.')
 
 @router.message(Command('paysupport'))
 async def paysupport(message,state):
